@@ -117,6 +117,110 @@ class TestPOP < Test::Unit::TestCase
     assert_not_predicate res, :frozen?
   end
 
+  PQC_HOST = '127.0.0.1'
+  PQC_GROUP = 'X25519MLKEM768'
+
+  def test_pop3s_pqc
+    unless defined?(OpenSSL::SSL) &&
+           OpenSSL::SSL::SSLContext.method_defined?(:groups=) &&
+           OpenSSL::SSL::SSLContext.method_defined?(:sigalgs=) &&
+           OpenSSL::SSL::SSLSocket.method_defined?(:group) &&
+           OpenSSL::SSL::SSLSocket.method_defined?(:sigalg)
+      omit 'OpenSSL cannot configure and report the group and signature algorithm'
+    end
+
+    ctx = OpenSSL::SSL::SSLContext.new
+    begin
+      ctx.groups = PQC_GROUP
+      ctx.sigalgs = 'mldsa65'
+      ca_key = OpenSSL::PKey.generate_key('ML-DSA-65')
+    rescue OpenSSL::SSL::SSLError, OpenSSL::PKey::PKeyError => e
+      omit "ML-KEM or ML-DSA unavailable: #{e.message}"
+    end
+    ca = pqc_certificate(1, 'Test CA', ca_key, nil, ca_key)
+    ctx.key = OpenSSL::PKey.generate_key('ML-DSA-65')
+    ctx.cert = pqc_certificate(2, PQC_HOST, ctx.key, ca, ca_key)
+    ctx.min_version = ctx.max_version = :TLS1_3
+    store = OpenSSL::X509::Store.new
+    store.add_cert(ca)
+    params = {verify_mode: OpenSSL::SSL::VERIFY_PEER, verify_hostname: true, cert_store: store}
+
+    # System policy can exclude PQC from the client's default algorithms.
+    # Only probe OpenSSL here, so POP3S failures are never omitted.
+    begin
+      with_pqc_server(ctx, probe: true) do |port|
+        client = OpenSSL::SSL::SSLContext.new
+        client.set_params(params)
+        TCPSocket.open(PQC_HOST, port) do |sock|
+          ssl = OpenSSL::SSL::SSLSocket.new(sock, client)
+          ssl.hostname = PQC_HOST
+          ssl.connect
+          ssl.post_connection_check(PQC_HOST)
+          assert_equal 'OK', ssl.read(2)
+        end
+      end
+    rescue OpenSSL::SSL::SSLError => e
+      raise unless /unsupported protocol|no (?:suitable|shared) (?:key share|signature algorithm|cipher)/i.match?(e.message)
+      omit "PQC handshake unavailable: #{e.message}"
+    end
+
+    with_pqc_server(ctx) do |port|
+      pop = Net::POP3.new(PQC_HOST, port)
+      pop.open_timeout = pop.read_timeout = 5
+      pop.enable_ssl(params)
+      pop.start(@ok_user, @users[@ok_user]) do
+        assert_equal 1, pop.n_mails
+      end
+    end
+  end
+
+  def with_pqc_server(ctx, probe: false)
+    tcp = TCPServer.new(PQC_HOST, 0)
+    server = Thread.new do
+      sock = tcp.accept
+      begin
+        ssl = OpenSSL::SSL::SSLSocket.new(sock, ctx)
+        ssl.accept
+        if probe
+          ssl.write 'OK'
+        else
+          pop_server_loop(ssl, false)
+        end
+        [ssl.ssl_version, ssl.group, ssl.sigalg]
+      ensure
+        sock.close
+      end
+    end
+    server.report_on_exception = false if probe
+    Timeout.timeout(10) { yield tcp.addr[1] }
+    assert_not_nil server.join(5), 'POP3S server did not finish'
+    assert_equal ['TLSv1.3', PQC_GROUP, 'mldsa65'], server.value
+  ensure
+    tcp&.close
+    # Collect the server's specific negotiation error before handling a generic alert.
+    server.kill.join(5) if server && !server.join(1)
+  end
+
+  def pqc_certificate(serial, cn, key, ca, ca_key)
+    cert = OpenSSL::X509::Certificate.new
+    cert.version = 2
+    cert.serial = serial
+    cert.subject = OpenSSL::X509::Name.parse("/CN=#{cn}")
+    cert.issuer = ca ? ca.subject : cert.subject
+    cert.public_key = key
+    cert.not_before = Time.now - 60
+    cert.not_after = Time.now + 3600
+    ef = OpenSSL::X509::ExtensionFactory.new(ca || cert, cert)
+    if ca
+      cert.add_extension(ef.create_extension('subjectAltName', "IP:#{PQC_HOST}"))
+    else
+      cert.add_extension(ef.create_extension('basicConstraints', 'CA:TRUE', true))
+      cert.add_extension(ef.create_extension('keyUsage', 'keyCertSign,cRLSign', true))
+    end
+    cert.sign(ca_key, nil)
+    cert
+  end
+
   def pop_test(apop=false)
     host = 'localhost'
     server = TCPServer.new(host, 0)
@@ -178,6 +282,8 @@ class TestPOP < Test::Unit::TestCase
         else
           sock.print "-ERR authentication failed\r\n"
         end
+      when /^STAT\r\n/
+        sock.print "+OK 1 100\r\n"
       when /^QUIT/
         sock.print "+OK bye\r\n"
         return
